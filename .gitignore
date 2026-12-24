@@ -1,0 +1,14 @@
+# Build output and packaged releases
+source/build/
+*.zip
+*.zip.sha256
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.devenv/
+.venv/
+
+# macOS
+.DS_Store
