@@ -116,3 +116,20 @@ def test_job_command_line_for_script_and_notebook():
     nb = {"kind": "ipynb", "script": "/x/nb.ipynb", "args": "", "pip": ""}
     cmd = w.command(nb)
     assert "papermill --log-output --no-progress-bar -k python3 nb.ipynb outputs/nb-executed.ipynb" in cmd
+
+
+def test_demo_schedule_from_separate_processes_is_isolated_and_cancellable(tmp_path):
+    def plan(action, **args):
+        code, lines = run(["gpu-plan"], {"action": action, **args}, {"COLABKEEPER_DEMO": "1"}, tmp_path)
+        assert code == 0, lines
+        return lines[-1]["data"]["plan"]
+
+    created = plan("create", accel="H100", interval=5, duration=60)
+    assert plan("status") == created
+    retry = plan("step", id=created["id"])
+    assert retry["status"] == "waiting" and retry["attempts"] == 1
+    assert plan("pause", id=created["id"])["status"] == "paused"
+    assert plan("resume", id=created["id"])["next_at"] == retry["next_at"]
+    assert plan("cancel", id=created["id"])["status"] == "cancelled"
+    assert plan("clear", id=created["id"]) is None
+    assert plan("status") is None

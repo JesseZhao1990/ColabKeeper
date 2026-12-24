@@ -37,7 +37,7 @@ struct SettingsView: View {
         .confirmationDialog("退出登录？", isPresented: $confirmLogout) {
             Button("退出登录", role: .destructive) { store.logout() }
         } message: {
-            Text("会删除本机钥匙串里的 Colab 登录信息，官方 colab 命令也会一起退出。不会停止正在运行的运行时。")
+            Text("退出后定时申请将暂停，官方 colab 命令也会退出登录。已开启的运行时仍会继续运行。")
         }
     }
 

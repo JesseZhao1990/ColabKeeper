@@ -171,8 +171,9 @@ def cmd_login(payload, rest):
 
 @command("logout")
 def cmd_logout(payload, rest):
-    from . import auth
+    from . import auth, gpu_plan
 
+    gpu_plan.run({"action": "logout"})
     removed = auth.logout()
     with ledger_file().edit() as led:
         led["account"] = {}
@@ -356,6 +357,29 @@ def cmd_tick(payload, rest):
     }
 
 
+@command("gpu-plan")
+def cmd_gpu_plan(payload, rest):
+    from . import gpu_plan
+
+    plan = gpu_plan.run(payload)
+    titles = {
+        "success": "申请成功", "existing": "已有同型号运行时", "expired": "已到期",
+        "attention": "需要核对", "failed": "已停止",
+    }
+    alert = None
+    if plan and plan["status"] in titles:
+        status = plan["status"]
+        alert = {
+            "id": f"gpu:{plan['id']}", "kind": "gpu", "endpoint": plan["endpoint"],
+            "level": {"success": "info", "attention": "critical"}.get(status, "warn"),
+            "title": f"定时申请 {plan['accel']} · {titles[status]}", "body": plan["message"],
+        }
+        enabled = config.load()["reminders"]["notify"]
+        with ledger_file().edit() as led:
+            ledger.mark_notified([alert], led, time.time(), enabled)
+    return {"plan": plan, "alert": alert}
+
+
 @command("start")
 def cmd_start(payload, rest):
     accel = payload.get("accel", "T4")
@@ -365,7 +389,7 @@ def cmd_start(payload, rest):
     rt = api.assign(accel, high_mem)
     now = time.time()
     name = (payload.get("name") or "").strip()[:40] or f"{catalog.label(accel)} · {time.strftime('%H:%M')}"
-    registry.created(rt["endpoint"], now, accel, rt["shape"], name)
+    registry.created(rt["endpoint"], now, rt["accelerator"], rt["shape"], name)
     learned = load_ledger().get("rates", {})
     return describe(rt, registry.get(rt["endpoint"]), None, now, learned)
 
@@ -489,8 +513,9 @@ def cmd_jobs(payload, rest):
 
 @command("job-start")
 def cmd_job_start(payload, rest):
-    from . import jobs
+    from . import gpu_plan, jobs
 
+    gpu_plan.check_manual(payload.get("accel", "T4"))
     _session()  # fail fast when signed out
     job = jobs.create(payload, config.load()["jobs"]["download_to"], worker_cmd())
     return jobs.public(job)

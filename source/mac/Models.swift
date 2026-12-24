@@ -175,6 +175,7 @@ struct HistoryEntry: Decodable, Identifiable {
     var reasonLabel: String {
         switch reason {
         case "manual": return "手动停止"
+        case "gpu_mismatch": return "配置不符已释放"
         case "autostop_idle": return "闲置自动停止"
         case "autostop_max_hours": return "超时自动停止"
         case "job_done": return "任务完成"

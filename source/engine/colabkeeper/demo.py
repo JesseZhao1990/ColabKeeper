@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 
 from . import catalog, config, ledger, protocol
+from .errors import EngineError
+from .store import JsonFile
 
 DAY = 86400.0
 COMMANDS: dict = {}
@@ -42,6 +44,35 @@ def _runtime(now: float) -> dict:
     }
 
 
+def _demo_gpu():
+    return JsonFile("demo-gpu.json", dict)
+
+
+class PlanApi:
+    """One unavailable attempt, then a local demo runtime. Never uses OAuth."""
+    def __init__(self, plan):
+        self.plan = plan
+
+    def ccu(self):
+        return {"balance": 486.3, "count": len(self.runtimes()), "rate": 1.24}
+
+    def runtimes(self):
+        extra = _demo_gpu().load()
+        return [_runtime(time.time())] + ([extra] if extra else [])
+
+    def assign(self, accel, high_mem, *, notebook_id):
+        if self.plan["attempts"] == 1:
+            raise EngineError("capacity", "模拟无空闲资源")
+        now = time.time()
+        shape = "HIGH_RAM" if high_mem else "STANDARD"
+        with _demo_gpu().edit() as rt:
+            rt.update(_runtime(now))
+            rt.update(endpoint=f"m-s-demo-{notebook_id}", name=f"{accel} · 定时申请", label=catalog.label(accel),
+                      accelerator=accel, shape=shape, started_at=now, minutes=0, idle_minutes=0, idle_since=now,
+                      est_cost=0, rate=catalog.rate_for(accel, shape, {})[0], rate_source="reference")
+            return rt
+
+
 @command("tick")
 def tick(payload, rest):
     now = time.time()
@@ -64,6 +95,7 @@ def tick(payload, rest):
         series.append({"day": ledger.local_day(now - i * DAY).isoformat(), "balance": round(max(value, balance), 1)})
     series[-1]["balance"] = balance
     rt = _runtime(now)
+    extra = _demo_gpu().load()
     alerts = ledger.build_alerts(now, balance, fc, cfg, {"rates": learned}, [rt])
     alerts.append(
         {
@@ -146,8 +178,8 @@ def tick(payload, rest):
         "now": now,
         "signed_in": True,
         "account": {"email": "demo@example.com", "tier": "SUBSCRIPTION_TIER_PRO"},
-        "ccu": {"balance": balance, "rate": 1.24, "count": 1},
-        "runtimes": [rt],
+        "ccu": {"balance": balance, "rate": 1.24 + extra.get("rate", 0), "count": 1 + bool(extra)},
+        "runtimes": [rt] + ([extra] if extra else []),
         "forecast": fc,
         "estimates": ledger.estimates(balance, learned),
         "usage": {"week": 31.6, "month": 113.7},
@@ -172,6 +204,9 @@ def start(payload, rest):
 
 @command("stop")
 def stop(payload, rest):
+    with _demo_gpu().edit() as rt:
+        if rt.get("endpoint") == payload.get("endpoint"):
+            rt.clear()
     return {"minutes": 47.0, "est_cost": 0.97, "reason": "manual"}
 
 
@@ -212,6 +247,14 @@ def ls(payload, rest):
 @command("login")
 def login(payload, rest):
     return {"email": "demo@example.com"}
+
+
+@command("logout")
+def logout(payload, rest):
+    from . import gpu_plan
+
+    gpu_plan.run({"action": "logout"})
+    return {"removed": False}
 
 
 @command("jobs")

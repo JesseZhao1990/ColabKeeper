@@ -41,9 +41,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         UNUserNotificationCenter.current().delegate = self
         store.onChange = { [weak self] in self?.updateStatusItem() }
         store.boot()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         let firstRun = !UserDefaults.standard.bool(forKey: "launchedBefore")
         UserDefaults.standard.set(true, forKey: "launchedBefore")
         if !args.contains("--background") && (firstRun || !launchedAsLoginItem()) { show() }
+    }
+
+    @objc func didWake(_ notification: Notification) {
+        if store.gpuPlan?.active == true { store.planCommand("status") }
     }
 
     func launchedAsLoginItem() -> Bool {
@@ -55,7 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     // MARK: window
 
     func makeWindow() {
-        host = NSHostingView(rootView: AnyView(MainView().environmentObject(store)))
+        host = NSHostingView(rootView: AnyView(MainView().environmentObject(store).background(Color(nsColor: .windowBackgroundColor))))
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -134,6 +140,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         var tip = "Colab 算力管家"
         if let ccu = tick?.ccu { tip += "\n余额 \(Fmt.units(ccu.balance)) 单元" }
         if let next = tick?.forecast?.next { tip += "\n\(Fmt.units(next.units)) 单元\(Fmt.daysLeft(next.expiresAt))过期" }
+        if let plan = store.gpuPlan, plan.active {
+            tip += "\n定时申请 \(plan.accel) · \(plan.nextDescription)"
+        }
         button.toolTip = tip
     }
 
@@ -183,13 +192,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }
             let start = add("新建运行时", nil)
             let startMenu = NSMenu()
+            startMenu.autoenablesItems = false
             for accel in tick.catalog {
                 let rate = tick.estimates?.first { $0.id == accel.id }?.rate ?? accel.refRate
                 let entry = add("\(accel.label)  ·  约 \(String(format: "%g", rate))/小时", #selector(startRuntime(_:)), object: accel.id, to: startMenu)
-                entry.isEnabled = store.startingAccel == nil
+                entry.isEnabled = store.startingAccel == nil && store.gpuPlan?.reserves(accel.id) != true
             }
             start.submenu = startMenu
             if runtimes.filter({ $0.jobId == nil }).count > 1 { _ = add("停止全部运行时", #selector(stopAll)) }
+        }
+        if let plan = store.gpuPlan {
+            menu.addItem(.separator())
+            let text = store.planAction == "step" ? "正在申请" : plan.nextDescription
+            _ = add("定时申请 \(plan.accel) · \(text)", #selector(openPlan))
+            if plan.active && store.planAction == nil {
+                if store.signedIn || !plan.paused {
+                    _ = add(plan.paused ? "继续定时申请" : "暂停定时申请", #selector(togglePlan))
+                }
+                _ = add("取消定时申请", #selector(cancelPlan))
+            }
+        } else if store.signedIn {
+            _ = add("定时申请 GPU…", #selector(openPlan))
         }
         menu.addItem(.separator())
         _ = add("打开 Colab 算力管家…", #selector(show), "o")
@@ -199,6 +222,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         _ = add("退出", #selector(quit), "q")
     }
 
+    @objc func openPlan() {
+        store.editingPlan = store.gpuPlan == nil
+        store.page = .runtimes
+        show()
+    }
+    @objc func togglePlan() {
+        guard let plan = store.gpuPlan, plan.active else { return }
+        store.planCommand(plan.paused ? "resume" : "pause")
+    }
+    @objc func cancelPlan() { store.planCommand("cancel") }
     @objc func refreshNow() { store.refresh() }
     @objc func openSettings() {
         store.page = .settings
@@ -259,6 +292,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard let out = args.first else { exit(64) }
         let page = args.count > 1 ? Page(rawValue: args[1]) ?? .overview : .overview
         store.page = page
+        if Engine.shared.demo {
+            store.editingPlan = args.contains("--plan-editor")
+            if args.contains("--compact") { window.setContentSize(NSSize(width: 920, height: 620)) }
+            if args.contains("--plan-status") {
+                Engine.shared.run("gpu-plan", ["action": "status"]) { [weak self] result in
+                    guard let self, case .success(let data) = result else { return }
+                    self.store.gpuPlan = self.store.decode((data as? JSON)?["plan"], as: GPUPlan.self)
+                }
+            }
+        }
         window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
         window.orderBack(nil)
         store.boot()

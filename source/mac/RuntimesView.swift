@@ -10,6 +10,13 @@ struct RuntimesView: View {
     var body: some View {
         PageScaffold(title: "运行时", subtitle: "运行时开着就按小时扣单元，不论是否在计算。") {
             HStack {
+                if store.gpuPlan?.active != true && !store.editingPlan {
+                    Button {
+                        store.editingPlan = true
+                    } label: {
+                        Label("定时申请 GPU", systemImage: "clock.arrow.circlepath")
+                    }.disabled(store.planAction != nil || store.startingAccel != nil)
+                }
                 if store.runtimes.count > 1 {
                     Button("全部停止") { store.stopAll() }
                 }
@@ -21,10 +28,16 @@ struct RuntimesView: View {
                 .disabled(store.refreshing)
             }
         } content: {
+            if store.editingPlan && store.gpuPlan?.active != true {
+                GPUPlanEditor(accel: initialGPU, highMem: initialGPU == accel && highMem)
+            } else if let plan = store.gpuPlan {
+                GPUPlanCard(plan: plan)
+            }
             active
-            newRuntime
+            if !store.editingPlan { newRuntime }
             history
         }
+        .id(store.editingPlan)
         .confirmationDialog(
             "停止「\(confirmStop?.name ?? "")」？", isPresented: Binding(get: { confirmStop != nil }, set: { if !$0 { confirmStop = nil } }),
             presenting: confirmStop
@@ -33,6 +46,12 @@ struct RuntimesView: View {
         } message: { _ in
             Text("运行时上 /content 里的文件会被清除，没下载的结果请先在「文件」里保存。")
         }
+    }
+
+    private var initialGPU: String {
+        if Engine.shared.demo && store.snapshot { return "A100" }
+        if store.catalog.contains(where: { $0.id == accel && $0.variant == "GPU" }) { return accel }
+        return "T4"
     }
 
     @ViewBuilder var active: some View {
@@ -101,10 +120,17 @@ struct RuntimesView: View {
                     Label("启动", systemImage: "play.fill")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(store.startingAccel != nil)
+                .disabled(store.startingAccel != nil || store.gpuPlan?.reserves(accel) == true)
             }
-            Text("好一点的 GPU（L4/A100/G4/H100）经常没有空闲，申请失败时换 T4 通常就能成功。可用型号取决于你的订阅。")
-                .font(.caption).foregroundStyle(.secondary)
+            if let plan = store.gpuPlan, plan.active {
+                if plan.accel == accel && !plan.paused {
+                    Text("已有同型号定时申请。如需手动启动，请先暂停或取消计划。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            } else {
+                Text("想等指定型号有空闲时再启动？选好 GPU 后，点右上角「定时申请 GPU」。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 

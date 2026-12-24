@@ -8,6 +8,7 @@ Colab API.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import uuid
@@ -50,6 +51,8 @@ def explain(exc: BaseException, action: str) -> EngineError:
             "Colab 拒绝了新的运行时：同时运行的数量到上限，或这种加速器暂时限额。",
             "先停掉不用的运行时，或换一种加速器再试。",
         )
+    if status == 429:
+        return EngineError("rate_limit", "Colab 限制了请求频率（HTTP 429）。", "请稍后再试。")
     if status == 401:
         return EngineError(
             "auth",
@@ -63,9 +66,11 @@ def explain(exc: BaseException, action: str) -> EngineError:
             "谷歌拒绝了这次请求（HTTP 403）。",
             "确认登录的是有计算单元的账号。第一次用的话，先在浏览器打开一次 colab.research.google.com 接受服务条款。",
         )
+    if action == "assign" and "no backend with gpu available" in str(getattr(exc, "response_body", "")).lower():
+        return EngineError("capacity", "这种 GPU 现在没有空闲资源。", "稍后再试。")
     if status == 400 and action == "assign":
         return EngineError("not_eligible", "当前账号不能使用这种配置。", "换一种加速器，或关掉「高内存」。")
-    if isinstance(exc, requests.exceptions.ReadTimeout) and action == "assign":
+    if isinstance(exc, requests.exceptions.Timeout) and action == "assign":
         return EngineError(
             "assign_timeout",
             "申请运行时超时了，不确定是否已经分配成功。",
@@ -138,19 +143,28 @@ class Api:
                 return rt
         raise EngineError("gone", "这个运行时已经停止了。", "刷新一下列表。")
 
-    def assign(self, accel_id: str, high_mem: bool) -> dict:
+    def assign(self, accel_id: str, high_mem: bool, *, notebook_id: uuid.UUID | None = None) -> dict:
         spec = catalog.BY_ID.get(accel_id)
         if spec is None:
             raise EngineError("bad_accel", f"不认识的加速器：{accel_id}")
         accelerator = Accelerator(spec.api)
         shape = resolve_assign_shape(accelerator, high_mem=high_mem)
-        try:
-            res = self.client.assign(uuid.uuid4(), variant=Variant(spec.variant), accelerator=accelerator, shape=shape)
-        except Exception as e:
-            raise explain(e, "assign") from e
+        from .gpu_plan import allocation_lock
+
+        manual_gpu = spec.variant == "GPU" and notebook_id is None
+        with allocation_lock(accel_id, manual=True) if manual_gpu else contextlib.nullcontext():
+            try:
+                res = self.client.assign(
+                    notebook_id or uuid.uuid4(), variant=Variant(spec.variant), accelerator=accelerator, shape=shape
+                )
+            except Exception as e:
+                raise explain(e, "assign") from e
+        # A reconciled GET may omit the accelerator. Scheduled requests also
+        # check the assignment list before reporting the device as ready.
+        actual = getattr(res, "accelerator", accelerator)
         return {
             "endpoint": res.endpoint,
-            "accelerator": accel_id,
+            "accelerator": catalog.from_api(getattr(actual, "value", actual)),
             "shape": _shape_name(shape),
             "_url": res.runtime_proxy_info.url,
             "_token": res.runtime_proxy_info.token,

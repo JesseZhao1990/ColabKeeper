@@ -54,6 +54,13 @@ final class Store: ObservableObject {
     @Published var startProgress = ""
     @Published var stopping: Set<String> = []
 
+    // Scheduled GPU request. The balance timer must not drive allocations.
+    @Published var gpuPlan: GPUPlan?
+    @Published var planAction: String?
+    @Published var editingPlan = false
+    var planTimer: Timer?
+    var refreshAfterPlan = false
+
     // Console
     @Published var consoleEndpoint: String?
     @Published var cells: [String: [Cell]] = [:]
@@ -85,6 +92,7 @@ final class Store: ObservableObject {
         if Engine.shared.ready {
             setup = .ready
             refresh()
+            if !snapshot { planCommand("status") }
         } else {
             setup = .needed
         }
@@ -103,6 +111,7 @@ final class Store: ObservableObject {
             if ok {
                 self.setup = .ready
                 self.refresh()
+                if !self.snapshot { self.planCommand("status") }
             } else {
                 self.setup = .failed(self.installLog.last ?? "安装失败")
             }
@@ -153,6 +162,10 @@ final class Store: ObservableObject {
                 self.error = failure
                 self.schedule(after: 300)
             }
+            if self.refreshAfterPlan {
+                self.refreshAfterPlan = false
+                self.refresh()
+            }
             self.lastRefresh = Date()
             self.onChange?()
             then?()
@@ -183,15 +196,15 @@ final class Store: ObservableObject {
         }
     }
 
-    private func postNotifications(_ alerts: [Alert]) {
+    func postNotifications(_ alerts: [Alert]) {
         guard !snapshot, !Engine.shared.demo, !alerts.isEmpty else { return }
         let center = UNUserNotificationCenter.current()
         for alert in alerts {
             let content = UNMutableNotificationContent()
             content.title = alert.title
             content.body = alert.body
-            if alert.level != "info" { content.sound = .default }
-            content.userInfo = ["page": alert.kind == "job" ? "jobs" : (alert.endpoint != nil ? "runtimes" : "overview")]
+            if alert.level != "info" || alert.kind == "gpu" { content.sound = .default }
+            content.userInfo = ["page": alert.kind == "job" ? "jobs" : (alert.kind == "gpu" || alert.endpoint != nil ? "runtimes" : "overview")]
             center.add(UNNotificationRequest(identifier: alert.id, content: content, trigger: nil))
         }
     }
@@ -246,6 +259,7 @@ final class Store: ObservableObject {
 
     func logout() {
         Engine.shared.run("logout") { [weak self] result in
+            self?.planCommand("status")
             if case .failure(let f) = result { self?.error = f }
             self?.refresh()
         }
