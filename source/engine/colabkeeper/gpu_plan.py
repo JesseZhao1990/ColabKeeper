@@ -67,16 +67,24 @@ def _owner(email):
     return hashlib.sha256(email.strip().casefold().encode()).hexdigest()
 
 
+def _validate_models(models, high_mem):
+    if (not isinstance(models, list) or not models
+            or any(not isinstance(m, str) or m not in catalog.BY_ID or catalog.BY_ID[m].variant != "GPU"
+                   for m in models)
+            or len(set(models)) != len(models)):
+        raise EngineError("bad_plan", "请选择至少一种 GPU 型号，不能重复。")
+    if not isinstance(high_mem, bool) or (high_mem and not any(catalog.BY_ID[m].high_mem for m in models)):
+        raise EngineError("bad_plan", "所选型号不支持这个内存配置。")
+
+
 def _create(payload):
     from . import auth
 
-    accel = payload.get("accel")
-    spec = catalog.BY_ID.get(accel) if isinstance(accel, str) else None
-    if not spec or spec.variant != "GPU":
-        raise EngineError("bad_plan", "请选择一种 GPU 型号。")
+    models = payload.get("accels", [payload.get("accel")])
     high_mem = payload.get("high_mem", False)
-    if not isinstance(high_mem, bool) or (high_mem and not spec.high_mem):
-        raise EngineError("bad_plan", "这个型号不支持所选的内存配置。")
+    _validate_models(models, high_mem)
+    if "accel" in payload and payload["accel"] != models[0]:
+        raise EngineError("bad_plan", "首选型号与候选列表不一致。")
     interval = payload.get("interval", 10)
     duration = payload.get("duration", 360)
     minimum = payload.get("min_balance", 0)
@@ -95,7 +103,8 @@ def _create(payload):
     if payload.get("email") and owner != _owner(payload["email"]):
         raise EngineError("account_changed", "谷歌账号已更换，请重新确认登录账号。")
     return {
-        "id": uuid.uuid4().hex, "_owner": owner, "_demo": demo, "accel": accel,
+        "id": uuid.uuid4().hex, "_owner": owner, "_demo": demo,
+        "accel": models[0], "accels": models, "rounds": 0,
         "high_mem": high_mem, "interval": interval, "min_balance": minimum,
         "start_at": start, "end_at": start + duration * 60 if duration else None,
         "next_at": start, "last_at": None, "attempts": 0,
@@ -125,7 +134,7 @@ def _preflight(plan):
     return api, live
 
 
-def _assign_once(api, plan):
+def _assign_once(api, plan, accel):
     # The CLI would otherwise issue up to four POSTs for one scheduled attempt.
     # This engine process runs a single command. Reuse one notebook UUID for
     # the plan so the CLI can reconcile a prior request before submitting.
@@ -133,7 +142,8 @@ def _assign_once(api, plan):
     old = os.environ.get(key)
     os.environ[key] = "0"
     try:
-        return api.assign(plan["accel"], plan["high_mem"], notebook_id=uuid.UUID(plan["id"]))
+        high_mem = plan["high_mem"] and catalog.BY_ID[accel].high_mem
+        return api.assign(accel, high_mem, notebook_id=uuid.UUID(plan["id"]))
     finally:
         if old is None:
             del os.environ[key]
@@ -162,22 +172,24 @@ def _verify(plan, api, before, response):
     accel, shape = actual["accelerator"], actual["shape"]
     name = f"{accel} · 定时申请"
     registry.created(endpoint, plan["last_at"], accel, shape, name)
-    if accel == plan["accel"] and response["accelerator"] != accel:
+    selected = accel in plan["accels"]
+    if selected and response["accelerator"] != accel:
         return _finish(plan, "attention", "申请结果与运行时列表中的 GPU 型号不一致，请手动核对。", endpoint)
-    wrong_memory = catalog.BY_ID[plan["accel"]].high_mem and (shape == "HIGH_RAM") != plan["high_mem"]
-    if accel != plan["accel"] or wrong_memory:
+    wrong_memory = selected and catalog.BY_ID[accel].high_mem and (shape == "HIGH_RAM") != plan["high_mem"]
+    if not selected or wrong_memory:
         try:
             api.unassign(endpoint)
         except EngineError:
             return _finish(plan, "attention", f"分到的 {accel} 配置不符且释放失败，请立即手动检查。", endpoint)
         registry.finish(endpoint, time.time(), {}, "gpu_mismatch")
         return _retry(plan, f"实际分配的 {accel} 配置不符，已释放。")
+    plan["accel"] = accel
     return _finish(plan, "success", f"{accel} 已就绪，已停止重试。运行时开启后会消耗计算单元。", endpoint)
 
 
 def check_manual(accel):
     plan = _file().load()
-    if plan.get("accel") == accel and plan.get("status") in {"waiting", "requesting"}:
+    if plan.get("status") in {"waiting", "requesting"} and accel in plan.get("accels", [plan["accel"]]):
         raise EngineError("plan_exists", f"已有 {accel} 定时申请。请先暂停或取消，再手动启动或提交任务。")
 
 
@@ -200,29 +212,38 @@ def _step(plan):
         return _expire(plan)
     if time.time() < plan["next_at"]:
         return plan
-    try:
-        api, live = _preflight(plan)
-    except EngineError as err:
-        if err.code in {"network", "unavailable", "auth_refresh"}:
-            return _retry(plan, "无法确认账号、余额或运行时列表，本轮未申请。")
-        return _finish(plan, "failed", err.message if err.code != "api" else "无法读取 Colab 状态，已停止申请。")
-    for rt in live:
-        if rt["accelerator"] == plan["accel"]:
-            return _finish(plan, "existing", "已有同型号运行时，未重复申请。请检查用途和内存配置。", rt["endpoint"])
-    if _expired(plan):
-        return _expire(plan)
+    # Only a capacity refusal permits moving to the next model. Recheck
+    # the account and inventory between requests, including all alternatives.
+    for index, accel in enumerate(plan["accels"]):
+        if _expired(plan):
+            return _expire(plan)
+        try:
+            api, live = _preflight(plan)
+        except EngineError as err:
+            if err.code in {"network", "unavailable", "auth_refresh"}:
+                return _retry(plan, "无法确认账号、余额或运行时列表，稍后重试。")
+            return _finish(plan, "failed", err.message if err.code != "api" else "无法读取 Colab 状态，已停止申请。")
+        for rt in live:
+            if rt["accelerator"] in plan["accels"]:
+                plan["accel"] = rt["accelerator"]
+                return _finish(plan, "existing", f"已有 {rt['accelerator']} 运行时，未重复申请。请检查用途和内存配置。", rt["endpoint"])
+        if _expired(plan):
+            return _expire(plan)
 
-    plan.update(status="requesting", last_at=time.time(), attempts=plan["attempts"] + 1)
-    _save(plan)
-    try:
-        response = _assign_once(api, plan)
-    except EngineError as err:
-        if err.code == "capacity":
-            return _retry(plan, "暂时没有空闲资源，稍后按间隔重试。")
-        if err.code in {"too_many", "forbidden", "not_eligible", "rate_limit", "auth"}:
-            return _finish(plan, "failed", err.message)
-        return _finish(plan, "attention", UNCERTAIN)
-    return _verify(plan, api, live, response)
+        if index == 0:
+            plan["rounds"] += 1
+        plan.update(status="requesting", last_at=time.time(), attempts=plan["attempts"] + 1)
+        _save(plan)
+        try:
+            response = _assign_once(api, plan, accel)
+        except EngineError as err:
+            if err.code == "capacity":
+                continue
+            if err.code in {"too_many", "forbidden", "not_eligible", "rate_limit", "auth"}:
+                return _finish(plan, "failed", err.message)
+            return _finish(plan, "attention", UNCERTAIN)
+        return _verify(plan, api, live, response)
+    return _retry(plan, "所选型号均无空闲，稍后按原顺序重试。")
 
 
 def _change(plan, payload):
@@ -243,7 +264,10 @@ def _change(plan, payload):
     if not plan or plan["id"] != payload.get("id"):
         raise EngineError("plan_changed", "定时申请已变更，请刷新。")
     if action == "step":
-        with allocation_lock(plan["accel"]):
+        _validate_models(plan["accels"], plan["high_mem"])
+        with contextlib.ExitStack() as locks:
+            for model in sorted(plan["accels"]):
+                locks.enter_context(allocation_lock(model))
             return _step(plan)
     if action == "clear" and plan["status"] not in ACTIVE:
         return {}
@@ -266,6 +290,10 @@ def run(payload):
             saved = _file().load()
             if saved and saved["_demo"] != (os.environ.get("COLABKEEPER_DEMO") == "1"):
                 raise EngineError("bad_plan", "演示与正式计划必须使用不同的数据目录。")
+            if saved:
+                # v1.1 had one request per round. A status read must not rewrite it.
+                saved.setdefault("accels", [saved["accel"]])
+                saved.setdefault("rounds", saved["attempts"])
             plan = _change(saved.copy(), payload)
             if plan != saved:
                 _save(plan)

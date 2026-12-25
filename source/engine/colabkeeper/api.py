@@ -70,10 +70,12 @@ def explain(exc: BaseException, action: str) -> EngineError:
         return EngineError("capacity", "这种 GPU 现在没有空闲资源。", "稍后再试。")
     if status == 400 and action == "assign":
         return EngineError("not_eligible", "当前账号不能使用这种配置。", "换一种加速器，或关掉「高内存」。")
-    if isinstance(exc, requests.exceptions.Timeout) and action == "assign":
+    # A failed gateway may have forwarded the POST before losing its response.
+    # A second candidate could then create an additional billable runtime.
+    if action == "assign" and (status in (502, 504) or isinstance(exc, requests.exceptions.Timeout)):
         return EngineError(
             "assign_timeout",
-            "申请运行时超时了，不确定是否已经分配成功。",
+            "没有收到可靠的申请结果，不确定是否已经分配成功。",
             "稍等片刻刷新列表；如果出现了新运行时，不用的话记得停止。",
         )
     if status in (502, 503, 504) or isinstance(exc, requests.exceptions.Timeout):

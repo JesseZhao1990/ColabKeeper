@@ -432,8 +432,16 @@ def test_demo_logout_does_not_clear_real_credentials(cloud, tmp_path, monkeypatc
     assert command("status")["status"] == "paused"
 
 
-@pytest.mark.parametrize("status,expected", [(503, "waiting"), (429, "failed"), (200, "success")])
-def test_real_cli_sends_one_post_per_due_attempt(cloud, monkeypatch, status, expected):
+@pytest.mark.parametrize("models,status,expected,requested", [
+    (["A100"], 503, "waiting", ["A100"]),
+    (["A100"], 429, "failed", ["A100"]),
+    (["A100"], 200, "success", ["A100"]),
+    (["G4", "A100", "L4"], 409, "success", ["G4", "A100"]),
+    (["G4", "A100"], 502, "attention", ["G4"]),
+    (["G4", "A100"], 504, "attention", ["G4"]),
+    (["G4", "A100"], 429, "failed", ["G4"]),
+])
+def test_real_cli_sends_one_post_per_due_attempt(cloud, monkeypatch, models, status, expected, requested):
     """Exercise CLI URL construction, data models and retry loop with only HTTP stubbed."""
     from urllib.parse import parse_qs, urlsplit
     import requests
@@ -455,16 +463,19 @@ def test_real_cli_sends_one_post_per_due_attempt(cloud, monkeypatch, status, exp
             body = {"assignments": live}
         elif parsed.path.endswith("/assign"):
             params = parse_qs(parsed.query)
-            assert params["accelerator"] == ["A100"] and params["variant"] == ["GPU"]
-            assert params["shape"] == ["hm"]
+            model = params["accelerator"][0]
+            assert params["variant"] == ["GPU"]
+            assert params.get("shape") == (["hm"] if model == "A100" else None)
             if method == "GET":
-                body = {"acc": "A100", "nbh": params["nbh"][0], "variant": "GPU", "token": "demo"}
+                body = {"acc": model, "nbh": params["nbh"][0], "variant": "GPU", "token": "demo"}
             else:
                 assert method == "POST"
-                posts.append(params["nbh"][0])
-                code = status
+                posts.append((model, params["nbh"][0]))
+                code = status if model == models[0] else 200
+                if code == 409:
+                    body = {"error": "No backend with GPU available."}
                 if code == 200:
-                    body = {"endpoint": "fresh", "accelerator": "A100", "variant": 1, "machineShape": 1,
+                    body = {"endpoint": "fresh", "accelerator": model, "variant": 1, "machineShape": 1,
                             "runtimeProxyInfo": {"token": "private", "tokenExpiresInSeconds": 3600, "url": "https://vm"}}
                     live.append(body)
         else:
@@ -476,9 +487,13 @@ def test_real_cli_sends_one_post_per_due_attempt(cloud, monkeypatch, status, exp
         return response
 
     monkeypatch.setattr(session, "request", transport)
-    plan = start(high_mem=True)
-    assert step(plan)["status"] == expected
-    assert len(posts) == 1 and os.environ["COLAB_CLI_ASSIGN_RETRIES"] == "3"
+    plan = command("create", accels=models, high_mem=True)
+    result = step(plan)
+    assert result["status"] == expected
+    assert [model for model, _ in posts] == requested
+    assert len({key for _, key in posts}) == 1 and os.environ["COLAB_CLI_ASSIGN_RETRIES"] == "3"
+    if expected == "success":
+        assert result["accel"] == "A100" and len(live) == 1
     if status == 503:
         cloud.now += 600
         assert step(plan)["attempts"] == 2
@@ -514,3 +529,144 @@ def test_plain_memory_request_does_not_accept_more_expensive_high_memory(cloud):
     cloud.result = runtime("fresh", shape="HIGH_RAM")
     assert step(start())["status"] == "waiting"
     assert cloud.released == ["fresh"]
+
+
+def multi(*models, **options):
+    return command("create", accels=list(models), **options)
+
+
+def test_ordered_candidates_use_one_runtime_and_report_winner(cloud, monkeypatch):
+    plan = multi("G4", "H100", "A100", high_mem=True)
+    assert plan["accels"] == ["G4", "H100", "A100"]
+    allocate = cloud.assign
+
+    def first_unavailable(accel, high_mem, *, notebook_id):
+        cloud.fail = EngineError("capacity", "empty") if accel == "G4" else None
+        return allocate(accel, high_mem, notebook_id=notebook_id)
+
+    monkeypatch.setattr(cloud, "assign", first_unavailable)
+    result = cli.cmd_gpu_plan({"action": "step", "id": plan["id"]}, [])
+    winner = result["plan"]
+    assert winner["status"] == "success" and winner["accel"] == "H100"
+    assert winner["attempts"] == 2 and winner["rounds"] == 1
+    assert winner["accels"] == plan["accels"] and not winner["next_at"]
+    assert "H100" in result["alert"]["title"] and "G4" not in result["alert"]["title"]
+    assert len(cloud.live) == 1 and registry.get("fresh")["accelerator"] == "H100"
+    assert step(plan) == winner
+    assert [(c[0], c[1]) for c in cloud.calls] == [("G4", False), ("H100", False)]
+    assert all(c[2] == uuid.UUID(plan["id"]) and c[3] == "0" for c in cloud.calls)
+
+
+def test_multi_all_unavailable_restarts_in_order_after_one_interval(cloud):
+    plan = multi("H100", "A100", "L4", interval=5, high_mem=True)
+    cloud.fail = EngineError("capacity", "unavailable")
+    waiting = step(plan)
+    assert waiting["status"] == "waiting" and waiting["next_at"] == cloud.now + 300
+    assert waiting["attempts"] == 3 and waiting["rounds"] == 1
+    assert command("pause", id=plan["id"])["accels"] == ["H100", "A100", "L4"]
+    cloud.now += 299
+    command("resume", id=plan["id"])
+    assert step(plan)["attempts"] == 3
+    cloud.now += 1
+    cloud.fail = None
+    winner = step(plan)
+    assert winner["status"] == "success" and winner["rounds"] == 2
+    assert [(c[0], c[1]) for c in cloud.calls] == [("H100", False), ("A100", True), ("L4", False), ("H100", False)]
+
+
+@pytest.mark.parametrize("models", [[], "G4", ["H100", "H100"], ["A100", "CPU"], ["G4", 1],
+                                    ["V5E1"], ["T4", ["L4"]], None, {"accel": "G4"}])
+def test_bad_multi_does_not_fall_back_to_legacy_accel(cloud, models):
+    with pytest.raises(EngineError) as err:
+        command("create", accel="G4", accels=models)
+    assert err.value.code == "bad_plan"
+    assert command("status") is None and not cloud.calls
+
+
+def test_multi_preexisting_candidate_stops_all_allocations(cloud):
+    cloud.live = [runtime("existing", "A100")]
+    plan = multi("H100", "G4", "A100")
+    result = step(plan)
+    assert result["status"] == "existing" and result["accel"] == "A100"
+    assert not cloud.calls and not cloud.released and not registry.get("existing")
+
+
+@pytest.mark.parametrize("failure", ["rate_limit", "too_many", "forbidden", "not_eligible", "auth",
+                                     "assign_timeout", "network", "api"])
+def test_only_capacity_allows_another_candidate(cloud, failure):
+    plan = multi("G4", "A100")
+    cloud.fail = EngineError(failure, "refused")
+    result = step(plan)
+    assert result["status"] in {"failed", "attention"} and not result["next_at"]
+    assert [c[0] for c in cloud.calls] == ["G4"]
+
+
+@pytest.mark.parametrize("change,expected", [("balance", "failed"), ("time", "expired"), ("external", "existing")])
+def test_second_choice_rechecks_inventory_deadline_and_balance(cloud, monkeypatch, change, expected):
+    def unavailable(accel, high_mem, *, notebook_id):
+        assert accel == "G4"
+        if change == "balance":
+            cloud.balance = 1
+        if change == "time":
+            cloud.now += 3600
+        if change == "external":
+            cloud.live = [runtime("elsewhere", "H100")]
+        raise EngineError("capacity", "no capacity")
+    monkeypatch.setattr(cloud, "assign", unavailable)
+    result = step(multi("G4", "H100", min_balance=10, duration=60))
+    assert result["status"] == expected and result["attempts"] == 1
+    assert not cloud.released
+
+
+def test_all_candidates_are_reserved_for_active_plan_only(cloud):
+    from colabkeeper import gpu_plan
+    plan = multi("L4", "G4", "H100")
+    for model in ["L4", "G4", "H100"]:
+        with pytest.raises(EngineError, match=model) as error:
+            gpu_plan.check_manual(model)
+        assert error.value.code == "plan_exists"
+    gpu_plan.check_manual("T4")
+    command("pause", id=plan["id"])
+    gpu_plan.check_manual("H100")
+
+
+def test_later_candidate_lock_prevents_partial_round(cloud):
+    from colabkeeper import gpu_plan
+    plan = multi("G4", "H100")
+    with gpu_plan.allocation_lock("H100"):
+        with pytest.raises(EngineError) as err:
+            step(plan)
+    assert err.value.code == "plan_busy" and not cloud.calls
+
+
+def test_legacy_plan_survives_read_and_single_model_resume(cloud, tmp_path):
+    plan = start(accel="H100")
+    path = tmp_path / "gpu-plan.json"
+    old = json.loads(path.read_text())
+    old.pop("accels", None)
+    old.pop("rounds", None)
+    old["attempts"] = 7
+    original = json.dumps(old)
+    path.write_text(original)
+    assert command("status")["accels"] == ["H100"]
+    assert path.read_text() == original
+    result = step(plan)
+    assert result["status"] == "success" and result["rounds"] == 8
+    assert [c[0] for c in cloud.calls] == ["H100"]
+
+
+def test_multi_accepts_verified_selected_alternative_only(cloud, monkeypatch):
+    def allocated(accel, high_mem, *, notebook_id):
+        cloud.live = [runtime("new", "A100", "HIGH_RAM")]
+        return cloud.live[0]
+    monkeypatch.setattr(cloud, "assign", allocated)
+    result = step(multi("G4", "A100", high_mem=True))
+    assert result["status"] == "success" and result["accel"] == "A100"
+    assert result["attempts"] == 1 and not cloud.released
+
+
+def test_multi_never_keeps_an_unselected_gpu(cloud):
+    cloud.result = runtime("fresh", "T4")
+    result = step(multi("G4", "A100"))
+    assert result["status"] == "waiting" and cloud.released == ["fresh"]
+    assert not cloud.live and len(cloud.calls) == 1

@@ -22,6 +22,15 @@ import AppKit
         store.boot()
         wait("demo boot", store) { store.signedIn && store.planAction == nil }
         precondition(store.gpuPlan == nil)
+        var choice = GPUSelection()
+        precondition(choice.ids.isEmpty)
+        choice.toggle("H100")
+        choice.toggle("G4")
+        choice.toggle("H100")
+        choice.toggle("H100")
+        choice.toggle("L4")
+        precondition(choice.ids == ["G4", "H100", "L4"])
+        precondition(!choice.ids.contains("T4"))
         store.planCommand("create", ["accel": "A100", "interval": 5, "duration": 60,
                                      "start_at": Date().timeIntervalSince1970 + 3])
         wait("timer submits first request", store) {
@@ -62,5 +71,22 @@ import AppKit
         wait("clear leaves runtime running", afterRestart) {
             afterRestart.gpuPlan == nil && afterRestart.runtimes.contains { $0.accelerator == "A100" }
         }
+        afterRestart.stop(afterRestart.runtimes.first { $0.accelerator == "A100" }!.endpoint)
+        wait("released previous demo runtime", afterRestart) {
+            !afterRestart.runtimes.contains { $0.accelerator == "A100" } && !afterRestart.refreshing
+        }
+        afterRestart.planCommand("create", ["accels": choice.ids, "interval": 5, "duration": 60,
+                                            "start_at": Date().timeIntervalSince1970 + 5])
+        wait("multi-model plan reserves every candidate", afterRestart) {
+            afterRestart.gpuPlan?.status == "waiting"
+        }
+        guard let plan = afterRestart.gpuPlan else { fatalError("missing plan") }
+        precondition(plan.label == "G4 → H100 → L4" && plan.reserves("H100") && !plan.reserves("T4"))
+        wait("first unavailable, second wins, no further timer", afterRestart) {
+            afterRestart.gpuPlan?.status == "success" && afterRestart.runtimes.contains { $0.accelerator == "H100" }
+        }
+        let result = afterRestart.gpuPlan!
+        precondition(result.accel == "H100" && result.attempts == 2 && result.rounds == 1)
+        precondition(result.label == "H100" && !result.reserves("G4") && afterRestart.planTimer == nil)
     }
 }

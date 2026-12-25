@@ -3,6 +3,7 @@ import SwiftUI
 struct RuntimesView: View {
     @EnvironmentObject var store: Store
     @State private var accel = "T4"
+    @State private var pickedAccel = false
     @State private var highMem = false
     @State private var name = ""
     @State private var confirmStop: Runtime?
@@ -29,7 +30,7 @@ struct RuntimesView: View {
             }
         } content: {
             if store.editingPlan && store.gpuPlan?.active != true {
-                GPUPlanEditor(accel: initialGPU, highMem: initialGPU == accel && highMem)
+                GPUPlanEditor(selection: GPUSelection(ids: initialGPUs), highMem: initialGPUs.contains(accel) && highMem)
             } else if let plan = store.gpuPlan {
                 GPUPlanCard(plan: plan)
             }
@@ -48,10 +49,14 @@ struct RuntimesView: View {
         }
     }
 
-    private var initialGPU: String {
-        if Engine.shared.demo && store.snapshot { return "A100" }
-        if store.catalog.contains(where: { $0.id == accel && $0.variant == "GPU" }) { return accel }
-        return "T4"
+    private var initialGPUs: [String] {
+        if Engine.shared.demo && store.snapshot,
+           let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--plan-models=") }) {
+            return arg.dropFirst("--plan-models=".count).split(separator: ",").map(String.init)
+        }
+        // The manual launcher's default T4 is not consent to schedule a T4.
+        guard pickedAccel || highMem, store.catalog.contains(where: { $0.id == accel && $0.variant == "GPU" }) else { return [] }
+        return [accel]
     }
 
     @ViewBuilder var active: some View {
@@ -61,7 +66,8 @@ struct RuntimesView: View {
                     Image(systemName: "moon.zzz").font(.title2).foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("没有运行中的运行时").font(.headline)
-                        Text("现在没有在扣单元。下面选一种加速器启动，或者到「任务」里提交脚本。").foregroundStyle(.secondary)
+                        Text(store.editingPlan ? "目前没有运行时扣费。申请成功后，新机器会显示在这里。" : "现在没有在扣单元。下面选一种加速器启动，或者到「任务」里提交脚本。")
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -77,6 +83,7 @@ struct RuntimesView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 10) {
                 ForEach(store.catalog) { item in
                     Button {
+                        pickedAccel = true
                         accel = item.id
                         if !item.highMem { highMem = false }
                     } label: {
@@ -123,7 +130,7 @@ struct RuntimesView: View {
                 .disabled(store.startingAccel != nil || store.gpuPlan?.reserves(accel) == true)
             }
             if let plan = store.gpuPlan, plan.active {
-                if plan.accel == accel && !plan.paused {
+                if plan.reserves(accel) {
                     Text("已有同型号定时申请。如需手动启动，请先暂停或取消计划。")
                         .font(.caption).foregroundStyle(.orange)
                 }

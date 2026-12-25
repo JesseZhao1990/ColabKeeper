@@ -141,7 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if let ccu = tick?.ccu { tip += "\n余额 \(Fmt.units(ccu.balance)) 单元" }
         if let next = tick?.forecast?.next { tip += "\n\(Fmt.units(next.units)) 单元\(Fmt.daysLeft(next.expiresAt))过期" }
         if let plan = store.gpuPlan, plan.active {
-            tip += "\n定时申请 \(plan.accel) · \(plan.nextDescription)"
+            tip += "\n定时申请 \(plan.label) · \(plan.nextDescription)"
         }
         button.toolTip = tip
     }
@@ -204,7 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if let plan = store.gpuPlan {
             menu.addItem(.separator())
             let text = store.planAction == "step" ? "正在申请" : plan.nextDescription
-            _ = add("定时申请 \(plan.accel) · \(text)", #selector(openPlan))
+            _ = add("定时申请 \(plan.label) · \(text)", #selector(openPlan))
             if plan.active && store.planAction == nil {
                 if store.signedIn || !plan.paused {
                     _ = add(plan.paused ? "继续定时申请" : "暂停定时申请", #selector(togglePlan))

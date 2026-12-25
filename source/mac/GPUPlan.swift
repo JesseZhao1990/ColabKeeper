@@ -1,8 +1,25 @@
 import Foundation
 
+/// Selection order is request order. Toggling off and back on moves a GPU to the end.
+struct GPUSelection {
+    private(set) var ids: [String]
+
+    init(ids: [String] = []) { self.ids = ids }
+
+    mutating func toggle(_ id: String) {
+        if let index = ids.firstIndex(of: id) {
+            ids.remove(at: index)
+        } else {
+            ids.append(id)
+        }
+    }
+}
+
 struct GPUPlan: Decodable, Identifiable {
     let id: String
     let accel: String
+    let accels: [String]
+    let rounds: Int
     let highMem: Bool
     let interval: Int
     let minBalance: Double
@@ -16,9 +33,16 @@ struct GPUPlan: Decodable, Identifiable {
     let endpoint: String?
 
     var active: Bool { status == "waiting" || status == "paused" }
-    func reserves(_ model: String) -> Bool { status == "waiting" && accel == model }
+    func reserves(_ model: String) -> Bool { status == "waiting" && accels.contains(model) }
     var paused: Bool { status == "paused" }
-    var label: String { accel + (highMem ? " · 高内存" : "") }
+    var label: String {
+        if status == "success" || status == "existing" { return accel }
+        return accels.joined(separator: " → ") + (highMem ? " · 高内存" : "")
+    }
+    var progress: String {
+        let prefix = accels.count > 1 ? "\(rounds) 轮 · " : ""
+        return prefix + "已申请 \(attempts) 次"
+    }
     var statusLabel: String {
         switch status {
         case "waiting": return attempts == 0 ? "等待申请" : "等待重试"

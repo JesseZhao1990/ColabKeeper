@@ -2,7 +2,7 @@ import SwiftUI
 
 struct GPUPlanEditor: View {
     @EnvironmentObject var store: Store
-    @State var accel: String
+    @State var selection: GPUSelection
     @State var highMem: Bool
     @State private var later = false
     @State private var start = Date().addingTimeInterval(30 * 60)
@@ -10,16 +10,32 @@ struct GPUPlanEditor: View {
     @State private var duration = 360
     @State private var minimum = "0"
 
-    private var selection: Accel? { store.catalog.first { $0.id == accel && $0.variant == "GPU" } }
+    private var models: [Accel] { store.catalog.filter { $0.variant == "GPU" } }
+    private var chosen: [Accel] { models.filter { selection.ids.contains($0.id) } }
+    private var highMemIDs: [String] { chosen.filter(\.highMem).map(\.id) }
+    private var memoryTitle: String {
+        guard !highMemIDs.isEmpty && highMemIDs.count < chosen.count else { return "高内存" }
+        return "高内存（仅 \(highMemIDs.joined(separator: "、"))）"
+    }
     private var threshold: Double? {
         guard let n = Double(minimum), (0...100000).contains(n) else { return nil }
         return n
     }
-    private var rate: Double {
-        let base = store.tick?.estimates?.first { $0.id == accel }?.rate ?? selection?.refRate ?? 0
-        return base * (highMem ? 1.1 : 1)
+    private func rate(_ model: Accel) -> Double {
+        let base = store.tick?.estimates?.first { $0.id == model.id }?.rate ?? model.refRate
+        return base * (highMem && model.highMem ? 1.1 : 1)
     }
-    private var existing: Bool { store.runtimes.contains { $0.accelerator == accel } }
+
+    private var estimate: String? {
+        let rates = chosen.map(rate)
+        guard let low = rates.min(), let high = rates.max() else { return nil }
+        let range = low == high ? Fmt.rate(low) : "\(Fmt.rate(low))–\(Fmt.rate(high))"
+        return "约 \(range) 单元/小时"
+    }
+
+    private var existing: String? {
+        selection.ids.first { id in store.runtimes.contains { $0.accelerator == id } }
+    }
     private var busy: Bool { store.planAction != nil }
 
     var body: some View {
@@ -27,22 +43,36 @@ struct GPUPlanEditor: View {
             HStack {
                 Label("定时申请 GPU", systemImage: "clock.arrow.circlepath").font(.headline)
                 Spacer()
-                Text("约 \(Fmt.rate(rate)) 单元/小时").monospacedDigit().foregroundStyle(.secondary)
+                if let estimate {
+                    Text(estimate).monospacedDigit().foregroundStyle(.secondary)
+                        .help("单台运行时每小时的预计消耗，实际以 Colab 为准")
+                }
             }
             Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 10) {
                 GridRow {
-                    Text("目标型号").foregroundStyle(.secondary)
-                    HStack(spacing: 16) {
-                        Picker("目标型号", selection: $accel) {
-                            ForEach(store.catalog.filter { $0.variant == "GPU" }) { a in
-                                Text("\(a.label) · \(a.memory)").tag(a.id)
-                            }
-                        }
-                        .labelsHidden().frame(width: 244)
-                        .onChange(of: accel) { _, _ in if selection?.highMem != true { highMem = false } }
-                        Toggle("高内存", isOn: $highMem).disabled(selection?.highMem != true)
-                            .help("提高系统内存，显存不变")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("目标型号")
+                        Text("可多选").font(.caption)
+                    }.foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        ForEach(models) { model in modelButton(model) }
                     }
+                }
+                GridRow {
+                    Color.clear.frame(width: 0, height: 0)
+                    HStack {
+                        if selection.ids.isEmpty {
+                            Text("按点击顺序申请，缺货时尝试下一种。")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("申请顺序  \(selection.ids.joined(separator: " → "))")
+                                .fontWeight(.medium)
+                                .help("再次点击可取消选择，重新选中会排到最后")
+                        }
+                        Spacer(minLength: 8)
+                        Toggle(memoryTitle, isOn: $highMem).disabled(highMemIDs.isEmpty)
+                            .help("仅提高支持机型的系统内存，显存不变")
+                    }.font(.callout)
                 }
                 GridRow {
                     Text("开始时间").foregroundStyle(.secondary)
@@ -101,10 +131,44 @@ struct GPUPlanEditor: View {
                 Button(action: submit) {
                     if busy { ProgressView().controlSize(.small) }
                     else { Text("启用定时申请") }
-                }.buttonStyle(.borderedProminent).disabled(warning != nil || selection == nil)
+                }.buttonStyle(.borderedProminent).disabled(warning != nil || chosen.isEmpty)
             }
         }
         .disabled(busy)
+    }
+
+    private func modelButton(_ model: Accel) -> some View {
+        let index = selection.ids.firstIndex(of: model.id)
+        let selected = index != nil
+        return Button {
+            selection.toggle(model.id)
+            if highMemIDs.isEmpty { highMem = false }
+        } label: {
+            VStack(spacing: 4) {
+                HStack(spacing: 5) {
+                    if let index {
+                        Image(systemName: "\(index + 1).circle.fill").foregroundStyle(Theme.accent)
+                    } else {
+                        Image(systemName: "circle").foregroundStyle(.tertiary)
+                    }
+                    Text(model.id).font(.headline)
+                }
+                Text(model.memory).font(.caption).foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity)
+            .background(RoundedRectangle(cornerRadius: 8)
+                .fill(selected ? Theme.accent.opacity(0.10) : Color.primary.opacity(0.025)))
+            .overlay(RoundedRectangle(cornerRadius: 8)
+                .stroke(selected ? Theme.accent : Theme.line, lineWidth: selected ? 1.5 : 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("\(model.label) · \(model.memory) · 约 \(Fmt.rate(rate(model))) 单元/小时")
+        .accessibilityLabel("\(model.label)，显存 \(model.memory)")
+        .accessibilityValue(index.map { "已选，第 \($0 + 1) 顺位" } ?? "未选")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var idleNote: String {
@@ -115,13 +179,13 @@ struct GPUPlanEditor: View {
     private var warning: String? {
         guard threshold != nil else { return "请输入 0 到 100000 之间的余额。" }
         if later && start <= Date() { return "请选择未来的开始时间。" }
-        if !later && existing { return "已有同型号运行时，请先检查现有机器，或指定稍后的时间。" }
+        if !later, let existing { return "已有 \(existing) 在运行，请取消选择该型号或指定稍后的时间。" }
         return nil
     }
 
     private func submit() {
-        guard let threshold, warning == nil else { return }
-        var fields: JSON = ["accel": accel, "high_mem": highMem, "interval": interval,
+        guard let threshold, warning == nil, !chosen.isEmpty else { return }
+        var fields: JSON = ["accels": selection.ids, "high_mem": highMem && !highMemIDs.isEmpty, "interval": interval,
                             "duration": duration, "min_balance": threshold]
         if later { fields["start_at"] = start.timeIntervalSince1970 }
         if let email = store.tick?.account?.email { fields["email"] = email }
@@ -179,7 +243,7 @@ struct GPUPlanCard: View {
                 Text(running ? "正在检查账号、余额和实际配置，请稍候。" : plan.message)
                     .foregroundStyle(plan.status == "attention" ? Color.red : Color.secondary)
                 Spacer()
-                Text("已申请 \(plan.attempts) 次" + (plan.lastAt.map { " · 上次 \(Fmt.dateTime($0))" } ?? ""))
+                Text(plan.progress + (plan.lastAt.map { " · 上次 \(Fmt.dateTime($0))" } ?? ""))
                     .monospacedDigit().foregroundStyle(.secondary)
             }.font(.caption)
         }

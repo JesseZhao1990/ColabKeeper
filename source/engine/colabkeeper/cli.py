@@ -369,10 +369,11 @@ def cmd_gpu_plan(payload, rest):
     alert = None
     if plan and plan["status"] in titles:
         status = plan["status"]
+        models = plan["accel"] if status in {"success", "existing"} else " → ".join(plan["accels"])
         alert = {
             "id": f"gpu:{plan['id']}", "kind": "gpu", "endpoint": plan["endpoint"],
             "level": {"success": "info", "attention": "critical"}.get(status, "warn"),
-            "title": f"定时申请 {plan['accel']} · {titles[status]}", "body": plan["message"],
+            "title": f"定时申请 {models} · {titles[status]}", "body": plan["message"],
         }
         enabled = config.load()["reminders"]["notify"]
         with ledger_file().edit() as led:
